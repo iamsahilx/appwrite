@@ -22,6 +22,12 @@ class UploadManager {
   private readonly maxConcurrentUploads = 3
   /** In-memory queue when IndexedDB writes are unavailable (e.g. Firefox private browsing). */
   private ephemeralItems = new Map<string, UploadItem>()
+  /**
+   * Files picked in this session, keyed by upload ID. Uploads read the file from
+   * here rather than from IndexedDB, because Safari can hand back a File that
+   * uploads with an empty body.
+   */
+  private files = new Map<string, File>()
 
   /**
    * Register a progress callback for an upload
@@ -83,9 +89,36 @@ class UploadManager {
       updatedAt: Date.now(),
     }
     if (this.ephemeralItems.has(item.id)) {
+      // Kept in memory only: IndexedDB was unavailable or refused this item.
       this.ephemeralItems.set(item.id, updated)
+      return
     }
     await db.saveUploadItem(updated)
+  }
+
+  private releaseFile(id: string): void {
+    this.files.delete(id)
+  }
+
+  /**
+   * The file to upload: the one picked in this session if we still have it,
+   * otherwise the copy stored in IndexedDB (e.g. after a page reload).
+   */
+  private resolveFile(item: UploadItem): File {
+    const picked = this.files.get(item.id)
+    if (picked) return picked
+
+    if (item.fileData instanceof File) {
+      return item.fileData
+    }
+    if (item.fileData instanceof Blob) {
+      // IndexedDB may return Blob instead of File
+      return new File([item.fileData], item.fileName, { type: item.fileType })
+    }
+    if (item.fileData instanceof ArrayBuffer) {
+      return this.arrayBufferToFile(item.fileData, item.fileName, item.fileType)
+    }
+    throw new Error('Invalid fileData type in upload item')
   }
 
   /**
@@ -130,8 +163,18 @@ class UploadManager {
       updatedAt: Date.now(),
     }
 
-    await db.saveUploadItem(uploadItem)
-    if (!db.isUploadPersistenceAvailable()) {
+    this.files.set(uploadId, file)
+
+    let persisted = false
+    try {
+      await db.saveUploadItem(uploadItem)
+      persisted = db.isUploadPersistenceAvailable()
+    } catch {
+      // Safari private browsing refuses to store File/Blob values in IndexedDB
+      // ("Error preparing Blob/File data to be stored in object store").
+      // The upload can still run from memory; it just won't survive a reload.
+    }
+    if (!persisted) {
       this.ephemeralItems.set(uploadId, uploadItem)
     }
 
@@ -224,26 +267,7 @@ class UploadManager {
         progress: 0,
       })
 
-      // Convert fileData to File if needed
-      // fileData might be a File object (from queueUpload), Blob (from IndexedDB), or ArrayBuffer
-      let file: File
-      if (item.fileData instanceof File) {
-        // Already a File object, use it directly
-        file = item.fileData
-      } else if (item.fileData instanceof Blob) {
-        // Convert Blob to File (IndexedDB may return Blob instead of File)
-        file = new File([item.fileData], item.fileName, { type: item.fileType })
-      } else if (item.fileData instanceof ArrayBuffer) {
-        // Convert ArrayBuffer back to File
-        file = this.arrayBufferToFile(
-          item.fileData,
-          item.fileName,
-          item.fileType,
-        )
-      } else {
-        // Fallback: should not happen, but handle gracefully
-        throw new Error('Invalid fileData type in upload item')
-      }
+      const file = this.resolveFile(item)
 
       // Perform the upload using Appwrite SDK
       const projectSdk = sdk.forProject(item.projectId)
@@ -301,6 +325,7 @@ class UploadManager {
         progress: 100,
         completedAt: Date.now(),
       })
+      this.releaseFile(item.id)
 
       this.emitProgress({
         id: item.id,
@@ -323,6 +348,7 @@ class UploadManager {
           status: 'cancelled',
           completedAt: Date.now(),
         })
+        this.releaseFile(item.id)
 
         this.emitProgress({
           id: item.id,
@@ -376,6 +402,7 @@ class UploadManager {
             error: errorMessage,
             completedAt: Date.now(),
           })
+          this.releaseFile(item.id)
 
           this.emitProgress({
             id: item.id,
@@ -454,6 +481,7 @@ class UploadManager {
           status: 'cancelled',
           completedAt: Date.now(),
         })
+        this.releaseFile(id)
       }
     }
   }
@@ -522,6 +550,7 @@ class UploadManager {
    */
   async removeUploadItem(id: string): Promise<void> {
     this.ephemeralItems.delete(id)
+    this.releaseFile(id)
     await db.deleteUploadItem(id)
   }
 
